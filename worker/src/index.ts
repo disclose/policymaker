@@ -1,9 +1,9 @@
-import { strToU8, zipSync } from 'fflate'
+import { strFromU8, strToU8, unzlibSync, zipSync, zlibSync } from 'fflate'
 
 import { buildPolicyBundleFiles } from '@/domain/bundle'
 import type { PolicyConfiguration } from '@/domain/types'
 
-import { composeMail, NOTICE, NOTICE_NAME, resendSender, type SendMail } from './mail'
+import { composeConfirmMail, composeMail, NOTICE, NOTICE_NAME, resendSender, type SendMail } from './mail'
 import { MAX_BODY_BYTES, normalizeForLimits, parseEmailRequest } from './schema'
 import { D1Store, type D1Like, type Store } from './store'
 
@@ -11,13 +11,17 @@ import { D1Store, type D1Like, type Store } from './store'
  * Backend for Policymaker's optional "Email me these files" box. It is the only server-side code
  * in the project and runs only when a visitor uses that box.
  *
- * It rebuilds the files from the validated answers with the same generator the browser uses, so a
- * caller cannot make it send an arbitrary attachment. It stores the address, the date and the
- * newsletter choice, and never the answers.
+ * Delivery is confirm-first. A request sends one fixed-text email with a confirmation link to the
+ * typed address. The answers ride inside that link, encrypted, so nothing is stored while the
+ * request is unconfirmed. Only when the owner of the address uses the link are the files rebuilt
+ * (with the same generator the browser uses, so no caller-supplied attachment is ever sent),
+ * emailed, and the address recorded. The answers themselves are never stored.
  */
 export const CONSENT_VERSION = '2026-11-30'
 export const LIMITS = { perIpDay: 5, perAddressDay: 2, perAddress30Days: 3, globalDayDefault: 200 }
 const RETENTION_DAYS = 365
+const CONFIRM_HOURS = 24
+const MAX_LINK_TOKEN = 6000
 const DAY_MS = 86_400_000
 
 export type Env = {
@@ -77,6 +81,49 @@ async function hmacHex(secret: string, value: string): Promise<string> {
 async function sha256Hex(value: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
+function base64Url(bytes: Uint8Array): string {
+  return toBase64(bytes).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')
+}
+
+function fromBase64Url(value: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(value.replaceAll('-', '+').replaceAll('_', '/'))
+  return Uint8Array.from(binary, (char) => char.charCodeAt(0))
+}
+
+type SealedRequest = { email: string; newsletter: boolean; configuration: PolicyConfiguration; expires: number }
+
+async function linkKey(secret: string): Promise<CryptoKey> {
+  const raw = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`confirm-link:${secret}`))
+  return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt'])
+}
+
+/** Compresses and encrypts a request (AES-256-GCM) so it can travel in the confirmation link. */
+export async function sealRequest(secret: string, request: SealedRequest): Promise<string> {
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const plain = Uint8Array.from(zlibSync(strToU8(JSON.stringify(request)), { level: 9 }))
+  const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await linkKey(secret), plain))
+  const token = new Uint8Array(iv.length + cipher.length)
+  token.set(iv)
+  token.set(cipher, iv.length)
+  return base64Url(token)
+}
+
+/** Null for anything that is not a link this server issued. */
+export async function openRequest(secret: string, token: string): Promise<SealedRequest | null> {
+  try {
+    const bytes = fromBase64Url(token)
+    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.slice(0, 12) }, await linkKey(secret), bytes.slice(12))
+    return JSON.parse(strFromU8(unzlibSync(new Uint8Array(plain)))) as SealedRequest
+  } catch {
+    return null
+  }
+}
+
+/** A link that lets the owner of an address block all Policymaker mail to it, before anything is saved. */
+async function blockToken(secret: string, emailKey: string): Promise<string> {
+  return `block-${emailKey}-${await hmacHex(secret, `block:${emailKey}`)}`
 }
 
 /** IPv6 addresses are grouped by /48: a single host or customer is commonly given that much. */
@@ -163,6 +210,9 @@ async function emailArtifacts(request: Request, deps: Deps): Promise<Response> {
   const monthBucket = `addr30:${emailKey}:${window30}`
   const windowEnd = new Date((window30 + 2) * 30 * DAY_MS).toISOString()
 
+  const linkToken = await sealRequest(deps.hashSecret, { email, newsletter, configuration, expires: now.getTime() + CONFIRM_HOURS * 3_600_000 })
+  if (linkToken.length > MAX_LINK_TOKEN) return json(400, { error: 'invalid', field: 'configuration' })
+
   if (!(await deps.store.reserve(ipBucket, LIMITS.perIpDay, dayEnd))) return json(429, { error: 'rate_limited' })
   // The global cap is decided before anything that depends on the address, so "unavailable" is
   // the same answer for every address.
@@ -184,15 +234,62 @@ async function emailArtifacts(request: Request, deps: Deps): Promise<Response> {
     return ACCEPTED()
   }
 
-  // The answer goes back now and the sending happens afterwards, so a request that sends and one
-  // that does not take about the same time and give the same answer.
-  deps.defer(deliver(deps, { email, emailKey, newsletter, configuration, now }).then(async (sent) => {
+  // Confirm-first: this request sends only a fixed-text email with a confirmation link. The files
+  // are built and sent when that link is used. The answer goes back now and the sending happens
+  // afterwards, so a request that sends and one that does not look the same from outside.
+  const confirmMail = composeConfirmMail({
+    to: email,
+    newsletter,
+    confirmUrl: `${deps.origin}/api/confirm#${linkToken}`,
+    blockUrl: `${deps.origin}/api/forget#${await blockToken(deps.hashSecret, emailKey)}`,
+    idempotencyKey: deps.randomId(),
+  })
+  deps.defer(deps.send(confirmMail).catch(() => false).then(async (sent) => {
     if (sent) return
     await deps.store.release(globalBucket)
     await deps.store.release(dayBucket)
     await deps.store.release(monthBucket)
   }).catch(() => {}))
   return ACCEPTED()
+}
+
+const CONFIRM_PAGE = `<p>Press the button to receive the files you asked for at Policymaker. Nothing is sent or saved until you do.</p>
+<form method="post" action="/api/confirm"><input type="hidden" id="token" name="token">
+<button type="submit">Confirm and send my files</button></form>
+<p>If you did not ask for these files, close this page. The link stops working after 24 hours.</p>
+<script>if(location.hash.length>1){document.getElementById('token').value=location.hash.slice(1)}</script>`
+
+/** The owner of the address used the confirmation link: now build, send and record. */
+async function confirm(request: Request, deps: Deps): Promise<Response> {
+  if (request.method === 'GET') return page(200, 'Confirm your request', CONFIRM_PAGE)
+  const refused = () => page(400, 'Link not accepted', '<p>This confirmation link is not valid or has expired. Go back to Policymaker and ask again, or download the files there.</p>')
+  if (!deps.enabled) return page(503, 'Email is unavailable', '<p>Email delivery is switched off right now. You can download the files at Policymaker instead.</p>')
+  const bytes = await readLimited(request, MAX_LINK_TOKEN + 1024)
+  if (bytes === null) return refused()
+  const token = (new URLSearchParams(new TextDecoder().decode(bytes)).get('token') ?? '').trim()
+  if (!/^[A-Za-z0-9_-]{40,6000}$/.test(token)) return refused()
+  const sealed = await openRequest(deps.hashSecret, token)
+  const now = deps.now()
+  if (!sealed || typeof sealed.expires !== 'number' || sealed.expires < now.getTime()) return refused()
+  // The link is authenticated, and the request was validated when it was made; validate again
+  // anyway, so the generator only ever sees input that has passed the current schema.
+  const parsed = parseEmailRequest({ email: sealed.email, newsletter: sealed.newsletter, turnstileToken: '', honeypot: '', configuration: sealed.configuration })
+  if (!parsed.ok) return refused()
+  const { email, newsletter, configuration } = parsed.value
+  const emailKey = await hmacHex(deps.hashSecret, `email:${normalizeForLimits(email)}`)
+  if (await deps.store.isSuppressed(emailKey)) return refused()
+
+  // Each link works once. The reservation is atomic, so two clicks cannot both send.
+  const usedBucket = `confirm:${await sha256Hex(token)}`
+  if (!(await deps.store.reserve(usedBucket, 1, new Date(sealed.expires + DAY_MS).toISOString()))) {
+    return page(200, 'Already confirmed', '<p>This link has already been used. Check your inbox, and your spam folder, for the files.</p>')
+  }
+  const sent = await deliver(deps, { email, emailKey, newsletter, configuration, now }).catch(() => false)
+  if (!sent) {
+    await deps.store.release(usedBucket)
+    return page(502, 'Could not send', '<p>The email could not be sent. Try the link again in a few minutes, or download the files at Policymaker.</p>')
+  }
+  return page(200, 'Your files are on their way', '<p>We have emailed the files to you. Check your spam folder if they do not arrive in a few minutes.</p>')
 }
 
 async function deliver(
@@ -233,7 +330,7 @@ async function deliver(
 
 // The delete link carries its token after "#", which browsers never send to a server, so the
 // token stays out of request logs. A GET only shows this page; nothing changes until the POST.
-const FORGET_PAGE = `<p>Use the buttons below to remove your address from Policymaker's records.</p>
+const FORGET_PAGE = `<p>Use the buttons below to remove your address from Policymaker's records, or to block Policymaker from emailing it. The second button works even if nothing has been saved yet.</p>
 <form method="post" action="/api/forget"><p><label for="token">Delete code from your email link</label><br><input type="text" id="token" name="token" autocomplete="off" required></p>
 <button type="submit" name="mode" value="delete">Delete my record</button>
 <button type="submit" name="mode" value="suppress" class="quiet">Delete it and never email this address again</button></form>
@@ -250,6 +347,15 @@ async function forget(request: Request, deps: Deps): Promise<Response> {
   const token = (form.get('token') ?? '').trim()
   const done = page(200, 'Done', '<p>If that code was valid, the record is deleted. This cannot be undone.</p>')
   if (!/^[a-z0-9-]{16,200}$/i.test(token)) return done
+  // A block link from a confirmation email: there may be no record yet, only an address to block.
+  const block = /^block-([0-9a-f]{64})-([0-9a-f]{64})$/.exec(token)
+  if (block) {
+    const [, emailKey, signature] = block as unknown as [string, string, string]
+    if (signature === (await hmacHex(deps.hashSecret, `block:${emailKey}`)) && form.get('mode') === 'suppress') {
+      await deps.store.suppress(emailKey, deps.now().toISOString())
+    }
+    return done
+  }
   const removed = await deps.store.forget(await sha256Hex(token))
   if (!removed) return done
   const at = deps.now().toISOString()
@@ -264,6 +370,9 @@ export async function handle(request: Request, deps: Deps): Promise<Response> {
   try {
     if (pathname === '/api/email-artifacts') {
       return request.method === 'POST' ? await emailArtifacts(request, deps) : json(405, { error: 'method' })
+    }
+    if (pathname === '/api/confirm') {
+      return request.method === 'GET' || request.method === 'POST' ? await confirm(request, deps) : json(405, { error: 'method' })
     }
     if (pathname === '/api/forget') {
       return request.method === 'GET' || request.method === 'POST' ? await forget(request, deps) : json(405, { error: 'method' })

@@ -28,7 +28,7 @@ const validEmail = computed(() => isEmailAddress(email.value) && !/\s/.test(emai
 const emailError = computed(() => (touched.value && !validEmail.value ? 'Enter a complete email address.' : ''))
 
 const MESSAGES: Record<EmailOutcome | 'check_unavailable', string> = {
-  accepted: 'If this request can be processed, an email will arrive shortly. Check your spam folder too.',
+  accepted: 'If this request can be processed, a confirmation email will arrive shortly. Use the link in it and the files follow. Check your spam folder too.',
   invalid: 'The server did not accept these details. Email delivery allows only letters, numbers and plain punctuation in the organization name, and plain addresses and links. Download the files instead.',
   rate_limited: 'Too many requests from this network today. Download the files instead.',
   check_failed: 'The abuse check did not pass. Reload the page and try again, or download the files instead.',
@@ -112,10 +112,12 @@ async function send(): Promise<void> {
       </label>
       <p class="email-artifacts__notice">
         When you press Send, your answers and this address go to the Policymaker server, which
-        rebuilds the files and emails them through Resend. We keep the address and the date for
-        12 months. We do not store your answers; Resend, our mail provider, keeps a copy of the
-        sent message. If the newsletter box is ticked, the address is added to the disclose.io
-        newsletter list. Every email has a link to delete your address.
+        emails a confirmation link to the address. Nothing is saved at that point: your answers
+        travel inside the link, encrypted. When the link is used, the server rebuilds the files,
+        emails them through Resend, and keeps the address and the date for 12 months. We do not
+        store your answers; Resend, our mail provider, keeps a copy of the sent messages. If the
+        newsletter box is ticked, confirming also adds the address to the disclose.io newsletter
+        list. Every email has a link to delete or block your address.
       </p>
       <div ref="widget" class="email-artifacts__check" />
       <div class="email-artifacts__actions">

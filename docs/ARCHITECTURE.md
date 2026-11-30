@@ -85,16 +85,18 @@ The Download step can show an "Email me these files" box. It is off unless a bui
 
 - Nothing is loaded or sent until the visitor opens the box. Opening it loads Cloudflare Turnstile, an abuse check, and the box says so before the click.
 - Pressing Send makes the app's single network call (`src/domain/emailDelivery.ts`): the wizard answers, the email address and the newsletter choice go to a same-origin `/api/` path.
+- Delivery is confirm-first. The visitor gets one email with a confirmation link, and the files follow only after that link is used.
 - The newsletter box is ticked by default and can be unticked.
 
 **On the server** (`worker/`, a Cloudflare Worker)
 
 - The request is checked against a strict schema: exact keys, allowlisted values, length caps, no control or direction-override characters. The wizard's validators are for form feedback; the schema is the security boundary.
-- The files are rebuilt from the validated answers with the same generator the browser uses (`buildPolicyBundleFiles`). The server never accepts a file from the caller, so it cannot be made to send an arbitrary attachment.
+- A request sends only a fixed-text email with a confirmation link to the typed address. The answers travel inside that link, compressed and encrypted (AES-256-GCM), so nothing is stored while a request is unconfirmed, and a stranger whose address was typed receives nothing a requester wrote. The link works once and for 24 hours.
+- When the link is used, the files are rebuilt from the validated answers with the same generator the browser uses (`buildPolicyBundleFiles`), emailed, and the address is recorded. The server never accepts a file from the caller, so it cannot be made to send an arbitrary attachment.
 - The email's subject and body are fixed text. Nothing the requester typed appears outside the generated files, and the body says that disclose.io has not verified the requester or the contents.
-- Stored: the address, the date, the newsletter choice and the wording version. Not stored: the answers. Rows are deleted after 12 months by a daily job.
+- Stored, after confirmation only: the address, the date, the newsletter choice and the wording version. Not stored: the answers. Rows are deleted after 12 months by a daily job.
 - Limits, each reserved atomically before sending: per network per day, per address per day and per 30 days, and a global daily cap. A switch (`EMAIL_ENABLED`) turns the endpoint off.
-- Every email has a delete link. Its code sits after `#`, so it never reaches a server log. A GET shows a page and changes nothing; only the POST deletes. "Never email this address again" keeps a keyed hash, not the address.
+- The files email has a delete link, and the confirmation email has a link that blocks all future mail to the address before anything is saved. Link codes sit after `#`, so they never reach a server log. A GET shows a page and changes nothing; only the POST acts. "Never email this address again" keeps a keyed hash, not the address.
 - Newsletter adds and removals go to a queue. A separate job outside Cloudflare applies them to the newsletter list, so that list's admin key is never in the Worker.
 
 What this does not cover: the mail provider and the recipient's mail system keep their own copies of a sent message, for as long as they keep mail.

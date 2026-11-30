@@ -6,9 +6,11 @@ The only server-side code in this project. It runs when a visitor uses the optio
 
 | Path | Method | What it does |
 |---|---|---|
-| `/api/email-artifacts` | POST | Validates the answers, rebuilds the files, emails them as a ZIP, records the address |
+| `/api/email-artifacts` | POST | Validates the answers and emails a confirmation link to the address. Sends no files and saves nothing |
+| `/api/confirm` | GET | Shows the confirm page. Changes nothing |
+| `/api/confirm` | POST | For a valid, unused link: rebuilds the files, emails them as a ZIP, records the address |
 | `/api/forget` | GET | Shows the delete page. Changes nothing |
-| `/api/forget` | POST | Deletes the record for a delete code; optionally blocks future mail to that address |
+| `/api/forget` | POST | Deletes every record for a delete code's address; optionally blocks future mail to it. Also accepts the block link from a confirmation email |
 | any other `/api/*` | any | 404. Nothing under `/api/` is passed to the static site |
 
 ## Settings
@@ -23,7 +25,7 @@ The only server-side code in this project. It runs when a visitor uses the optio
 | `GLOBAL_DAILY_CAP` | variable | Optional. Defaults to 200 emails a day |
 | `RESEND_API_KEY` | secret | A sending-only key restricted to the sender's domain |
 | `TURNSTILE_SECRET` | secret | Secret for the Turnstile widget whose site key the site is built with |
-| `HASH_SECRET` | secret | Random value for the keyed hashes of addresses and networks |
+| `HASH_SECRET` | secret | Random value for the keyed hashes of addresses and networks, and for encrypting confirmation links. Changing it invalidates unconfirmed links |
 
 The endpoint stays off until every one of the required values is present.
 

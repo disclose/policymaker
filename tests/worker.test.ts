@@ -6,8 +6,8 @@ import { describe, expect, it } from 'vitest'
 import { buildPolicyBundleFiles } from '@/domain/bundle'
 import type { PolicyConfiguration } from '@/domain/types'
 
-import { clientNetwork, handle, LIMITS, type Deps } from '../worker/src/index'
-import { NOTICE_NAME, SUBJECT, ZIP_NAME, type Mail } from '../worker/src/mail'
+import { clientNetwork, handle, LIMITS, sealRequest, type Deps } from '../worker/src/index'
+import { CONFIRM_SUBJECT, NOTICE_NAME, SUBJECT, ZIP_NAME, type Mail } from '../worker/src/mail'
 import { normalizeForLimits } from '../worker/src/schema'
 import { MemoryStore } from '../worker/src/store'
 
@@ -52,7 +52,22 @@ function harness(overrides: Partial<Deps> = {}) {
     return response
   }
   const used = (prefix: string) => [...store.quota].filter(([bucket]) => bucket.startsWith(prefix)).reduce((sum, [, value]) => sum + value.n, 0)
-  return { deps, store, sent, run, used }
+  const confirmPost = (token: string) => new Request(`${ORIGIN}/api/confirm`, {
+    method: 'POST',
+    headers: { Origin: 'null', 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ token }),
+  })
+  /** Uses the confirmation link from the given email, as the owner of the address would. */
+  const confirm = (mail: Mail) => run(confirmPost(mail.text.match(/\/api\/confirm#([A-Za-z0-9_-]+)/)![1]!))
+  /** A whole successful delivery: request, then confirm. Returns the files email. */
+  const deliver = async (request: Request) => {
+    const before = sent.length
+    const response = await run(request)
+    if (response.status !== 202 || sent.length === before) return { response, files: undefined }
+    await confirm(sent[before]!)
+    return { response, files: sent[before + 1] }
+  }
+  return { deps, store, sent, run, used, confirm, confirmPost, deliver }
 }
 
 function body(extra: Record<string, unknown> = {}) {
@@ -71,16 +86,35 @@ const withAnswers = (patch: Partial<PolicyConfiguration>) => body({ configuratio
 const stripStamp = (text: string) => text.replace(/id:[a-z0-9-]+/g, 'id:X')
 
 describe('email endpoint: what it sends and stores', () => {
-  it('emails a ZIP rebuilt from the answers, and stores the address but never the answers', async () => {
+  it('first sends only a confirmation link: no files, nothing typed, nothing saved', async () => {
     const { run, store, sent } = harness()
-    const response = await run(post(body()))
+    expect((await run(post(body()))).status).toBe(202)
 
-    expect(response.status).toBe(202)
     expect(sent).toHaveLength(1)
     const mail = sent[0]!
     expect(mail.to).toBe('person@example.org')
+    expect(mail.subject).toBe(CONFIRM_SUBJECT)
+    expect(mail.attachment).toBeUndefined()
+    // The answers ride in the link, encrypted: none of them is readable in the message.
+    for (const typed of ['Example Widgets', 'Example', 'security@example.com', 'example.com/report']) {
+      expect(mail.text).not.toContain(typed)
+      expect(mail.html).not.toContain(typed)
+    }
+    expect(mail.text).toContain('Nothing has been saved')
+    expect(store.signups).toEqual([])
+    expect(store.ghost).toEqual([])
+  })
+
+  it('after confirmation emails a ZIP rebuilt from the answers, and stores the address but never the answers', async () => {
+    const { deliver, store, sent } = harness()
+    const { response, files } = await deliver(post(body()))
+
+    expect(response.status).toBe(202)
+    expect(sent).toHaveLength(2)
+    const mail = files!
+    expect(mail.to).toBe('person@example.org')
     expect(mail.subject).toBe(SUBJECT)
-    expect(mail.attachment.filename).toBe(ZIP_NAME)
+    expect(mail.attachment!.filename).toBe(ZIP_NAME)
     // Nothing the requester typed appears in the message itself.
     for (const typed of ['Example Widgets', 'security@example.com', 'example.com/report']) {
       expect(mail.text).not.toContain(typed)
@@ -88,7 +122,7 @@ describe('email endpoint: what it sends and stores', () => {
     }
     expect(mail.text).toContain('has not verified')
 
-    const zip = unzipSync(Uint8Array.from(atob(mail.attachment.contentBase64), (char) => char.charCodeAt(0)))
+    const zip = unzipSync(Uint8Array.from(atob(mail.attachment!.contentBase64), (char) => char.charCodeAt(0)))
     const expected = buildPolicyBundleFiles(configuration, NOW)
     expect(Object.keys(zip).sort()).toEqual([NOTICE_NAME, ...Object.keys(expected)].sort())
     for (const [name, content] of Object.entries(expected)) {
@@ -102,11 +136,56 @@ describe('email endpoint: what it sends and stores', () => {
   })
 
   it('does not queue a newsletter add when the box is unticked', async () => {
-    const { run, store, sent } = harness()
-    expect((await run(post(body({ newsletter: false })))).status).toBe(202)
-    expect(sent[0]!.text).not.toContain('newsletter, because')
+    const { deliver, store, sent } = harness()
+    await deliver(post(body({ newsletter: false })))
+    expect(sent[0]!.text).not.toContain('newsletter')
+    expect(sent[1]!.text).not.toContain('newsletter, because')
     expect(store.signups[0]!.newsletter).toBe(false)
     expect(store.ghost).toEqual([])
+  })
+
+  it('lets a confirmation link work once', async () => {
+    const { run, confirm, sent, store } = harness()
+    await run(post(body()))
+    expect((await confirm(sent[0]!)).status).toBe(200)
+    const second = await confirm(sent[0]!)
+    expect(await second.text()).toContain('already been used')
+    expect(sent).toHaveLength(2)
+    expect(store.signups).toHaveLength(1)
+  })
+
+  it('shows a page on GET and sends nothing, which is what mail scanners do', async () => {
+    const { run, sent, store } = harness()
+    await run(post(body()))
+    const response = await run(new Request(`${ORIGIN}/api/confirm`))
+    expect(response.status).toBe(200)
+    expect(await response.text()).toContain('Confirm and send my files')
+    expect(sent).toHaveLength(1)
+    expect(store.signups).toEqual([])
+  })
+
+  it('refuses a link that is forged, altered, expired or from another server', async () => {
+    const { run, confirmPost, sent, store, deps } = harness()
+    await run(post(body()))
+    const token = sent[0]!.text.match(/\/api\/confirm#([A-Za-z0-9_-]+)/)![1]!
+    const flipped = token.slice(0, 30) + (token[30] === 'A' ? 'B' : 'A') + token.slice(31)
+    const expired = await sealRequest(deps.hashSecret, { email: 'person@example.org', newsletter: true, configuration, expires: NOW.getTime() - 1 })
+    const otherServer = await sealRequest('another-secret', { email: 'person@example.org', newsletter: true, configuration, expires: NOW.getTime() + 60_000 })
+    for (const bad of ['A'.repeat(80), flipped, expired, otherServer]) {
+      expect((await run(confirmPost(bad))).status).toBe(400)
+    }
+    expect(sent).toHaveLength(1)
+    expect(store.signups).toEqual([])
+  })
+
+  it('revalidates what a link carries, so an old link cannot bypass a tightened schema', async () => {
+    const { run, confirmPost, sent, deps } = harness()
+    const unsafe = await sealRequest(deps.hashSecret, {
+      email: 'person@example.org', newsletter: false, expires: NOW.getTime() + 60_000,
+      configuration: { ...configuration, organizationName: '<img src=x onerror=alert(1)>' },
+    })
+    expect((await run(confirmPost(unsafe))).status).toBe(400)
+    expect(sent).toEqual([])
   })
 
   it('answers without waiting for the mail provider, so a send and a silent skip look the same', async () => {
@@ -115,7 +194,7 @@ describe('email endpoint: what it sends and stores', () => {
     expect((await handle(post(body()), deps)).status).toBe(202)
   })
 
-  it('stores nothing and gives the quota back when the send fails', async () => {
+  it('stores nothing and gives the quota back when the confirmation email cannot be sent', async () => {
     const { run, store, used } = harness({ send: async () => false })
     expect((await run(post(body()))).status).toBe(202)
     expect(store.signups).toEqual([])
@@ -166,15 +245,15 @@ describe('email endpoint: what it refuses', () => {
   it.each([
     'Example Widgets Ltd', "O'Reilly & Sons (UK), Inc.", 'Société Générale', '株式会社サンプル', 'Yahoo!', 'A+B Co-op 24',
   ])('accepts the ordinary organization name %s', async (organizationName) => {
-    const { run, sent } = harness()
-    expect((await run(post(withAnswers({ organizationName })))).status).toBe(202)
-    expect(sent).toHaveLength(1)
+    const { deliver, sent } = harness()
+    expect((await deliver(post(withAnswers({ organizationName })))).response.status).toBe(202)
+    expect(sent).toHaveLength(2)
   })
 
   it('never lets typed text become live markup in the emailed HTML policy', async () => {
-    const { run, sent } = harness()
-    await run(post(withAnswers({ organizationName: "O'Reilly & Sons (UK), Inc." })))
-    const zip = unzipSync(Uint8Array.from(atob(sent[0]!.attachment.contentBase64), (char) => char.charCodeAt(0)))
+    const { deliver } = harness()
+    const { files } = await deliver(post(withAnswers({ organizationName: "O'Reilly & Sons (UK), Inc." })))
+    const zip = unzipSync(Uint8Array.from(atob(files!.attachment!.contentBase64), (char) => char.charCodeAt(0)))
     const html = strFromU8(zip['disclose-io-vdp.html']!)
     expect(html).toContain('Reilly &amp; Sons (UK), Inc.')
     expect(html).not.toMatch(/<(script|img|svg|iframe|object|embed|form)\b/i)
@@ -243,16 +322,16 @@ describe('email endpoint: limits', () => {
     // An address that is already over its own limit gets the same 503, not a telltale 202.
     expect((await run(post(body({ email: 'cap0@example.org' }), {}, '198.51.100.50'))).status).toBe(503)
     expect(deps.globalDailyCap).toBe(2)
-    expect(store.signups).toHaveLength(2)
+    expect(store.signups).toEqual([])
   })
 })
 
 describe('delete link', () => {
   async function signupAndToken(extraSignups: Array<Record<string, unknown>> = []) {
     const context = harness()
-    await context.run(post(body()))
-    for (const [index, extra] of extraSignups.entries()) await context.run(post(body(extra), {}, `198.51.100.${index + 1}`))
-    const token = context.sent[0]!.text.match(/\/api\/forget#([a-z0-9-]+)/)![1]!
+    const first = await context.deliver(post(body()))
+    for (const [index, extra] of extraSignups.entries()) await context.deliver(post(body(extra), {}, `198.51.100.${index + 1}`))
+    const token = first.files!.text.match(/\/api\/forget#([a-z0-9-]+)/)![1]!
     return { ...context, token }
   }
 
@@ -287,8 +366,28 @@ describe('delete link', () => {
     await run(forgetPost(token, 'suppress'))
     expect(store.suppressed.size).toBe(1)
     expect([...store.suppressed].join()).not.toContain('person')
+    const mailsBefore = sent.length
     expect((await run(post(body(), {}, '198.51.100.9'))).status).toBe(202)
+    expect(sent).toHaveLength(mailsBefore)
+  })
+
+  it('lets the owner of an address block all mail from the confirmation email, before anything is saved', async () => {
+    const { run, sent, store } = harness()
+    await run(post(body()))
+    const block = sent[0]!.text.match(/\/api\/forget#(block-[0-9a-f-]+)/)![1]!
+    await run(forgetPost(block, 'suppress'))
+    expect(store.suppressed.size).toBe(1)
+    // The pending confirmation link is dead too, and a new request sends nothing.
+    expect((await run(new Request(`${ORIGIN}/api/confirm`, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ token: sent[0]!.text.match(/\/api\/confirm#([A-Za-z0-9_-]+)/)![1]! }) }))).status).toBe(400)
+    await run(post(body(), {}, '198.51.100.9'))
     expect(sent).toHaveLength(1)
+    expect(store.signups).toEqual([])
+  })
+
+  it('ignores a block link with a forged signature', async () => {
+    const { run, store } = harness()
+    await run(forgetPost(`block-${'a'.repeat(64)}-${'b'.repeat(64)}`, 'suppress'))
+    expect(store.suppressed.size).toBe(0)
   })
 
   it('gives the same answer for a wrong code and deletes nothing', async () => {

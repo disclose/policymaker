@@ -105,7 +105,7 @@ describe('EmailArtifacts box', () => {
     solveCheck('token-1')
     await nextTick()
     await wrapper.get('form').trigger('submit')
-    await vi.waitFor(() => expect(wrapper.get('[role="status"]').text()).toContain('an email will arrive'))
+    await vi.waitFor(() => expect(wrapper.get('[role="status"]').text()).toContain('a confirmation email will arrive'))
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
     const sent = JSON.parse(String((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body))
