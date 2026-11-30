@@ -31,7 +31,8 @@ flowchart LR
 | Entrypoint and routing | `src/main.ts`, `src/router.ts` | Mount Vue and preserve the public route contract |
 | Wizard state | `src/state/policymaker.ts` | In-memory answers, derived completion state, and route gating |
 | Domain | `src/domain/` | Policy selection, URI/domain/language validation, artifact generation, ZIP creation, downloads, and analytics contracts |
-| Components | `src/components/` | Accessible reusable controls, previews, progress, tabs, and DNS rows |
+| Page frame and styling | `src/App.vue`, `src/styles.css` | Top bar, centered layout, design tokens, and the light and dark themes |
+| Components | `src/components/` | Accessible reusable controls, previews, progress, tabs, DNS rows, the logo mark, and the theme button |
 | Views | `src/views/` | Route-specific wizard and download composition |
 | Guidance | `src/content/` | Explanatory product text; never canonical policy wording |
 | Build scripts | `scripts/` | Policy ingestion, architecture/legacy gates, direct-route output, and distribution verification |
@@ -63,9 +64,21 @@ The two legacy paths stay in `ROUTES` so the static build still emits a 200-stat
 
 These contracts live in pure functions and are exercised with examples plus property-based tests.
 
+## Presentation and theme
+
+The look matches [lookup.disclose.io](https://lookup.disclose.io): the same fonts, color values, corner sizes, and top bar. All styling lives in one file, `src/styles.css`. Components carry no style blocks of their own.
+
+- **Design tokens.** Colors, corner sizes, shadows, and fonts are custom properties on `:root`. Rules use the tokens, not literal colors.
+- **Light is the default.** Every visitor starts in light, whatever their device is set to. The dark values apply only under `:root[data-theme='dark']`, on screen. Print always uses light.
+- **Theme button.** `src/components/ThemeToggle.vue` sets `data-theme` on the root element. The choice is held in memory for the visit and is never written to browser storage, so a reload returns to light. This keeps the no-persistence boundary below intact.
+- **The policy preview stays light in both themes.** `.term-content` redeclares the light tokens locally. A policy selected in the preview and pasted into a document must not carry dark-theme colors.
+- **Page frame.** `src/App.vue` owns the top bar, the left column of wizard steps, and the footer. Below 900px the step list collapses to a one-line "Step N of 4" label.
+
+The wizard steps stay vertical because `ProgressSteps.vue` sets the height of the progress line in code.
+
 ## Static delivery and privacy
 
-The production bundle contains only static assets. Configuration is not written to local storage, session storage, IndexedDB, a cookie, or a backend. Generated downloads are assembled locally with browser object URLs.
+The production bundle contains only static assets. Configuration is not written to local storage, session storage, IndexedDB, a cookie, or a backend. The theme choice is held the same way, in memory for the visit. Generated downloads are assembled locally with browser object URLs.
 
 Analytics go to GA4 and PostHog through one function, `trackEvent` in `src/domain/analytics.ts`. Events carry only enumerated wizard answers (locale, channel count, CVD days, artifact, format) and the `policy_id` hash, never typed values. PostHog runs with `persistence: 'memory'` (no cookie or storage), autocapture, dead clicks and heatmaps off, and session replay on with all inputs masked (rendered text such as the policy preview is recorded), configured in `index.html`.
 
@@ -76,6 +89,7 @@ Analytics go to GA4 and PostHog through one function, `trackEvent` in `src/domai
 - Policy wording or translation: change DIOTerms, then update the submodule.
 - Artifact format or validation: change `src/domain/` and its tests.
 - Wizard behavior: change state, components/views, and router/component tests.
+- Look and feel: change tokens and rules in `src/styles.css`, and the page frame in `src/App.vue`. Check both themes.
 - Public copy: change `src/content/` or the relevant view.
 - Route inventory or metadata: change the generator/public assets and `scripts/verify-dist.ts`.
 - Deployment: change `.github/workflows/deploy.yml` and update `docs/DEPLOYMENT.md` in the same pull request.

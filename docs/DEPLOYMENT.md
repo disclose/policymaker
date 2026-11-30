@@ -25,6 +25,7 @@ bun run preview
 Verify the complete wizard in a real browser at both desktop and mobile widths. Confirm:
 
 - the organization, settings, VDP, safe-harbor, security.txt, and DNS steps render;
+- the page opens in light, the theme button switches to dark and back, and the policy preview stays light in both;
 - invalid HTTP URLs and malformed domains are blocked;
 - all available policy locales preview without unresolved placeholders;
 - individual artifacts and the ZIP download contain the configured values;
@@ -33,6 +34,8 @@ Verify the complete wizard in a real browser at both desktop and mobile widths. 
 ## Post-deployment verification
 
 After the `Build and Deploy` workflow finishes:
+
+GitHub Pages can keep serving the previous HTML for a short time after the workflow reports success. Before any check below, confirm the live page references the new hashed files under `/assets/` (the names in `dist/assets/` built from the same commit). A check run against the old HTML proves nothing about the new release.
 
 1. Open `https://policymaker.disclose.io/` with cache bypassed and confirm the introduction prose renders beneath the hero.
 2. Complete the wizard with a test organization and at least one reporting channel.
