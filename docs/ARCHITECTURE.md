@@ -1,6 +1,6 @@
 # Architecture
 
-policymaker is a client-only Vue 3 application that compiles to static files. It has no application backend, account system, database, or browser persistence.
+policymaker is a Vue 3 application that compiles to static files. It has no account system and no browser persistence, and the wizard runs entirely in the browser. There is one optional server-side piece, described under [Optional email delivery](#optional-email-delivery): a small endpoint that emails the generated files to a visitor who asks for them.
 
 ## Policy and artifact flow
 
@@ -33,6 +33,7 @@ flowchart LR
 | Domain | `src/domain/` | Policy selection, URI/domain/language validation, artifact generation, ZIP creation, downloads, and analytics contracts |
 | Page frame and styling | `src/App.vue`, `src/styles.css` | Top bar, centered layout, design tokens, and the light and dark themes |
 | Components | `src/components/` | Accessible reusable controls, previews, progress, tabs, DNS rows, the logo mark, and the theme button |
+| Email endpoint | `worker/` | The only server-side code: validates a request, rebuilds the files, emails them, records the address |
 | Views | `src/views/` | Route-specific wizard and download composition |
 | Guidance | `src/content/` | Explanatory product text; never canonical policy wording |
 | Build scripts | `scripts/` | Policy ingestion, architecture/legacy gates, direct-route output, and distribution verification |
@@ -76,13 +77,35 @@ The look matches [lookup.disclose.io](https://lookup.disclose.io): the same font
 
 The wizard steps stay vertical because `ProgressSteps.vue` sets the height of the progress line in code.
 
+## Optional email delivery
+
+The Download step can show an "Email me these files" box. It is off unless a build sets `VITE_EMAIL_API` and `VITE_TURNSTILE_SITE_KEY`, so a fork ships with no server and no third-party check.
+
+**In the browser**
+
+- Nothing is loaded or sent until the visitor opens the box. Opening it loads Cloudflare Turnstile, an abuse check, and the box says so before the click.
+- Pressing Send makes the app's single network call (`src/domain/emailDelivery.ts`): the wizard answers, the email address and the newsletter choice go to a same-origin `/api/` path.
+- The newsletter box is ticked by default and can be unticked.
+
+**On the server** (`worker/`, a Cloudflare Worker)
+
+- The request is checked against a strict schema: exact keys, allowlisted values, length caps, no control or direction-override characters. The wizard's validators are for form feedback; the schema is the security boundary.
+- The files are rebuilt from the validated answers with the same generator the browser uses (`buildPolicyBundleFiles`). The server never accepts a file from the caller, so it cannot be made to send an arbitrary attachment.
+- The email's subject and body are fixed text. Nothing the requester typed appears outside the generated files, and the body says that disclose.io has not verified the requester or the contents.
+- Stored: the address, the date, the newsletter choice and the wording version. Not stored: the answers. Rows are deleted after 12 months by a daily job.
+- Limits, each reserved atomically before sending: per network per day, per address per day and per 30 days, and a global daily cap. A switch (`EMAIL_ENABLED`) turns the endpoint off.
+- Every email has a delete link. Its code sits after `#`, so it never reaches a server log. A GET shows a page and changes nothing; only the POST deletes. "Never email this address again" keeps a keyed hash, not the address.
+- Newsletter adds and removals go to a queue. A separate job outside Cloudflare applies them to the newsletter list, so that list's admin key is never in the Worker.
+
+What this does not cover: the mail provider and the recipient's mail system keep their own copies of a sent message, for as long as they keep mail.
+
 ## Static delivery and privacy
 
-The production bundle contains only static assets. Configuration is not written to local storage, session storage, IndexedDB, a cookie, or a backend. The theme choice is held the same way, in memory for the visit. Generated downloads are assembled locally with browser object URLs.
+The production bundle contains only static assets. Configuration is not written to local storage, session storage, IndexedDB or a cookie, and it is not stored on any server. It is sent to the email endpoint only when a visitor uses the optional email box. The theme choice is held the same way, in memory for the visit. Generated downloads are assembled locally with browser object URLs.
 
 Analytics go to GA4 and PostHog through one function, `trackEvent` in `src/domain/analytics.ts`. Events carry only enumerated wizard answers (locale, channel count, CVD days, artifact, format) and the `policy_id` hash, never typed values. PostHog runs with `persistence: 'memory'` (no cookie or storage), autocapture, dead clicks and heatmaps off, and session replay on with all inputs masked (rendered text such as the policy preview is recorded), configured in `index.html`.
 
-`scripts/check-architecture.ts` guards the no-backend, no-runtime-policy-fetch, and no-persistence boundaries. `scripts/check-legacy.ts` prevents old Nuxt surfaces or duplicate runtime policy templates from returning.
+`scripts/check-architecture.ts` guards these boundaries: no browser storage, no runtime policy fetch, exactly one network call (the email box, to a same-origin `/api/` path), exactly one dynamically loaded script (Turnstile), and no other way to send data out. `scripts/check-legacy.ts` prevents old Nuxt surfaces or duplicate runtime policy templates from returning.
 
 ## Change map
 
@@ -90,6 +113,7 @@ Analytics go to GA4 and PostHog through one function, `trackEvent` in `src/domai
 - Artifact format or validation: change `src/domain/` and its tests.
 - Wizard behavior: change state, components/views, and router/component tests.
 - Look and feel: change tokens and rules in `src/styles.css`, and the page frame in `src/App.vue`. Check both themes.
+- Email delivery: change `worker/` and `src/domain/emailDelivery.ts` together, with `tests/worker.test.ts`. Update the wording in the box, this file and the README in the same pull request.
 - Public copy: change `src/content/` or the relevant view.
 - Route inventory or metadata: change the generator/public assets and `scripts/verify-dist.ts`.
 - Deployment: change `.github/workflows/deploy.yml` and update `docs/DEPLOYMENT.md` in the same pull request.

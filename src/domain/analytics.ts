@@ -159,6 +159,11 @@ export function trackCopy(
   })
 }
 
+/** The optional email box. Carries the outcome and the newsletter choice, never the address. */
+export function trackEmailRequest(outcome: string, newsletter: boolean): void {
+  trackEvent('email_artifacts_request', { outcome, newsletter })
+}
+
 export function trackBundleDownload(policyIdValue?: string): void {
   trackDownload('deployment_bundle', 'zip', { policyId: policyIdValue })
 }
