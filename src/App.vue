@@ -1,24 +1,33 @@
 <script setup lang="ts">
-import logo from '@/assets/logo-disclose-type.svg'
+import BrandMark from '@/components/BrandMark.vue'
 import ProgressSteps from '@/components/ProgressSteps.vue'
+import ThemeToggle from '@/components/ThemeToggle.vue'
 </script>
 
 <template>
   <div class="app-shell">
-    <header class="sidebar">
-      <RouterLink class="logo" to="/policymaker" aria-label="Policymaker home">
-        <img :src="logo" alt="disclose.io" />
+    <header class="header">
+      <RouterLink class="header-brand" to="/policymaker" aria-label="Policymaker home">
+        <BrandMark />
+        <span class="header-title">policymaker<span>.disclose.io</span></span>
       </RouterLink>
-      <ProgressSteps />
-    </header>
-    <main class="main">
-      <div class="content-shell">
-        <RouterView />
-        <footer>
-          &copy; Copyright {{ new Date().getFullYear() }} The
-          <a href="https://disclose.io">disclose.io</a> Project - Made with ♥️ by Jeremy Manoto and Casey Ellis.
-        </footer>
+      <div class="header-actions">
+        <ThemeToggle />
       </div>
-    </main>
+    </header>
+    <div class="layout">
+      <aside class="sidebar">
+        <ProgressSteps />
+      </aside>
+      <main class="main">
+        <div class="content-shell">
+          <RouterView />
+        </div>
+      </main>
+    </div>
+    <footer class="footer">
+      &copy; Copyright {{ new Date().getFullYear() }} The
+      <a href="https://disclose.io">disclose.io</a> Project - Made with ♥️ by Jeremy Manoto and Casey Ellis.
+    </footer>
   </div>
 </template>
