@@ -29,7 +29,7 @@ const emailError = computed(() => (touched.value && !validEmail.value ? 'Enter a
 
 const MESSAGES: Record<EmailOutcome | 'check_unavailable', string> = {
   accepted: 'If this request can be processed, an email will arrive shortly. Check your spam folder too.',
-  invalid: 'The server did not accept these details. Check the email address and your earlier answers.',
+  invalid: 'The server did not accept these details. Email delivery allows only letters, numbers and plain punctuation in the organization name, and plain addresses and links. Download the files instead.',
   rate_limited: 'Too many requests from this network today. Download the files instead.',
   check_failed: 'The abuse check did not pass. Reload the page and try again, or download the files instead.',
   unavailable: 'Email is unavailable right now. Download the files instead.',
@@ -82,8 +82,9 @@ async function send(): Promise<void> {
       <p class="eyebrow">Optional</p>
       <h2 id="email-artifacts-heading">Email me these files</h2>
       <p>
-        Get the same ZIP by email. Your answers stay in this browser unless you press Send here.
-        Opening this box loads a Cloudflare check that protects the form from abuse.
+        Get the same files by email. They are built in your browser; your answers are sent to
+        our server only if you press Send here. Opening this box loads a Cloudflare script that
+        protects the form from abuse.
       </p>
     </div>
     <AppButton v-if="!open" theme="transparent" @click="openPanel">Email me these files</AppButton>
@@ -112,8 +113,9 @@ async function send(): Promise<void> {
       <p class="email-artifacts__notice">
         When you press Send, your answers and this address go to the Policymaker server, which
         rebuilds the files and emails them through Resend. We keep the address and the date for
-        12 months and do not store your answers. If the newsletter box is ticked, the address is
-        added to the disclose.io newsletter list. Every email has a link to delete your address.
+        12 months. We do not store your answers; Resend, our mail provider, keeps a copy of the
+        sent message. If the newsletter box is ticked, the address is added to the disclose.io
+        newsletter list. Every email has a link to delete your address.
       </p>
       <div ref="widget" class="email-artifacts__check" />
       <div class="email-artifacts__actions">

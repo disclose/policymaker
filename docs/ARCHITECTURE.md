@@ -105,7 +105,7 @@ The production bundle contains only static assets. Configuration is not written 
 
 Analytics go to GA4 and PostHog through one function, `trackEvent` in `src/domain/analytics.ts`. Events carry only enumerated wizard answers (locale, channel count, CVD days, artifact, format) and the `policy_id` hash, never typed values. PostHog runs with `persistence: 'memory'` (no cookie or storage), autocapture, dead clicks and heatmaps off, and session replay on with all inputs masked (rendered text such as the policy preview is recorded), configured in `index.html`.
 
-`scripts/check-architecture.ts` guards these boundaries: no browser storage, no runtime policy fetch, exactly one network call (the email box, to a same-origin `/api/` path), exactly one dynamically loaded script (Turnstile), and no other way to send data out. `scripts/check-legacy.ts` prevents old Nuxt surfaces or duplicate runtime policy templates from returning.
+`scripts/check-architecture.ts` guards these boundaries: no browser storage, no runtime policy fetch, exactly one network call in app code (the email box, to a same-origin `/api/` path), exactly one dynamically loaded script (Turnstile), and none of the common accidental ways to send data out. It is a tripwire for accidents under `src/`, not a proof: it does not inspect `index.html` (which loads the analytics scripts), `public/` or dependencies. `scripts/check-legacy.ts` prevents old Nuxt surfaces or duplicate runtime policy templates from returning.
 
 ## Change map
 

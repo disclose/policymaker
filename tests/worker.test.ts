@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest'
 import { buildPolicyBundleFiles } from '@/domain/bundle'
 import type { PolicyConfiguration } from '@/domain/types'
 
-import { handle, LIMITS, type Deps } from '../worker/src/index'
+import { clientNetwork, handle, LIMITS, type Deps } from '../worker/src/index'
 import { NOTICE_NAME, SUBJECT, ZIP_NAME, type Mail } from '../worker/src/mail'
 import { normalizeForLimits } from '../worker/src/schema'
 import { MemoryStore } from '../worker/src/store'
@@ -30,6 +30,7 @@ const configuration: PolicyConfiguration = {
 function harness(overrides: Partial<Deps> = {}) {
   const store = new MemoryStore()
   const sent: Mail[] = []
+  const deferred: Promise<void>[] = []
   let counter = 0
   const deps: Deps = {
     enabled: true,
@@ -39,11 +40,19 @@ function harness(overrides: Partial<Deps> = {}) {
     store,
     send: async (mail) => { sent.push(mail); return true },
     verifyHuman: async (token) => token === 'human',
+    defer: (work) => { deferred.push(work) },
     now: () => NOW,
     randomId: () => `id-${String(++counter).padStart(12, '0')}`,
     ...overrides,
   }
-  return { deps, store, sent }
+  /** Handles a request and then lets the after-response work finish, as the platform would. */
+  const run = async (request: Request) => {
+    const response = await handle(request, deps)
+    await Promise.all(deferred.splice(0))
+    return response
+  }
+  const used = (prefix: string) => [...store.quota].filter(([bucket]) => bucket.startsWith(prefix)).reduce((sum, [, value]) => sum + value.n, 0)
+  return { deps, store, sent, run, used }
 }
 
 function body(extra: Record<string, unknown> = {}) {
@@ -58,12 +67,13 @@ function post(payload: unknown, headers: Record<string, string> = {}, ip = '203.
   })
 }
 
+const withAnswers = (patch: Partial<PolicyConfiguration>) => body({ configuration: { ...configuration, ...patch } })
 const stripStamp = (text: string) => text.replace(/id:[a-z0-9-]+/g, 'id:X')
 
 describe('email endpoint: what it sends and stores', () => {
   it('emails a ZIP rebuilt from the answers, and stores the address but never the answers', async () => {
-    const { deps, store, sent } = harness()
-    const response = await handle(post(body()), deps)
+    const { run, store, sent } = harness()
+    const response = await run(post(body()))
 
     expect(response.status).toBe(202)
     expect(sent).toHaveLength(1)
@@ -92,25 +102,33 @@ describe('email endpoint: what it sends and stores', () => {
   })
 
   it('does not queue a newsletter add when the box is unticked', async () => {
-    const { deps, store, sent } = harness()
-    expect((await handle(post(body({ newsletter: false })), deps)).status).toBe(202)
+    const { run, store, sent } = harness()
+    expect((await run(post(body({ newsletter: false })))).status).toBe(202)
     expect(sent[0]!.text).not.toContain('newsletter, because')
     expect(store.signups[0]!.newsletter).toBe(false)
     expect(store.ghost).toEqual([])
   })
 
-  it('stores nothing when the send fails', async () => {
-    const { deps, store } = harness({ send: async () => false })
-    expect((await handle(post(body()), deps)).status).toBe(502)
+  it('answers without waiting for the mail provider, so a send and a silent skip look the same', async () => {
+    // A provider that never replies must not hold the answer back.
+    const { deps } = harness({ send: () => new Promise<boolean>(() => {}) })
+    expect((await handle(post(body()), deps)).status).toBe(202)
+  })
+
+  it('stores nothing and gives the quota back when the send fails', async () => {
+    const { run, store, used } = harness({ send: async () => false })
+    expect((await run(post(body()))).status).toBe(202)
     expect(store.signups).toEqual([])
     expect(store.ghost).toEqual([])
+    expect(used('addr')).toBe(0)
+    expect(used('global')).toBe(0)
   })
 })
 
 describe('email endpoint: what it refuses', () => {
   it('answers 503 and sends nothing while switched off', async () => {
-    const { deps, sent } = harness({ enabled: false })
-    expect((await handle(post(body()), deps)).status).toBe(503)
+    const { run, sent } = harness({ enabled: false })
+    expect((await run(post(body()))).status).toBe(503)
     expect(sent).toEqual([])
   })
 
@@ -121,125 +139,161 @@ describe('email endpoint: what it refuses', () => {
     ['malformed JSON', () => post('{'), 400],
     ['an unknown key', () => post({ ...body(), cc: 'other@example.org' }), 400],
     ['two recipients', () => post(body({ email: 'a@example.org,b@example.org' })), 400],
-    ['a line break in the organization name', () => post(body({ configuration: { ...configuration, organizationName: 'Acme\r\nBcc: x@example.org' } })), 400],
-    ['a hidden direction-override character', () => post(body({ configuration: { ...configuration, organizationName: 'Acme ‮ Ltd' } })), 400],
-    ['an HTTP policy address', () => post(body({ configuration: { ...configuration, hostUrl: { type: 'url', prefix: 'http://', address: 'example.com/security' } } })), 400],
-    ['a disclosure window that is not offered', () => post(body({ configuration: { ...configuration, cvdTimelineDays: 91 } })), 400],
-    ['a language that does not exist', () => post(body({ configuration: { ...configuration, language: 'xx-XX' } })), 400],
-    ['nine reporting channels', () => post(body({ configuration: { ...configuration, channels: Array(9).fill(configuration.channels[0]) } })), 400],
+    ['a display-name recipient', () => post(body({ email: 'Victim <victim@example.org>' })), 400],
+    ['a recipient with a trailing dot', () => post(body({ email: 'person@example.org.' })), 400],
+    ['a line break in the organization name', () => post(withAnswers({ organizationName: 'Acme\r\nBcc: x@example.org' })), 400],
+    ['a hidden direction-override character', () => post(withAnswers({ organizationName: 'Acme ‮ Ltd' })), 400],
+    ['a zero-width character', () => post(withAnswers({ organizationName: 'Acme​Ltd' })), 400],
+    ['a line separator character', () => post(withAnswers({ organizationName: 'Acme Ltd' })), 400],
+    ['an HTML tag in the organization name', () => post(withAnswers({ organizationName: '<img src=x onerror=alert(1)>' })), 400],
+    ['a Markdown link in the organization name', () => post(withAnswers({ organizationName: '[Verify your account](https://evil.example)' })), 400],
+    ['a Markdown image in the organization name', () => post(withAnswers({ organizationName: '![](https://evil.example/pixel)' })), 400],
+    ['markup inside an email channel', () => post(withAnswers({ channels: [{ type: 'email', prefix: 'mailto:', address: 'x@y.co<svg/onload=alert(1)>' }] })), 400],
+    ['markup inside a link channel', () => post(withAnswers({ channels: [{ type: 'url', prefix: 'https://', address: 'a.co/<svg/onload=alert(1)>' }] })), 400],
+    ['a quote inside a link channel', () => post(withAnswers({ channels: [{ type: 'url', prefix: 'https://', address: 'a.co/"x;y' }] })), 400],
+    ['an HTTP policy address', () => post(withAnswers({ hostUrl: { type: 'url', prefix: 'http://', address: 'example.com/security' } })), 400],
+    ['a disclosure window that is not offered', () => post(withAnswers({ cvdTimelineDays: 91 })), 400],
+    ['a language that does not exist', () => post(withAnswers({ language: 'xx-XX' as never })), 400],
+    ['nine reporting channels', () => post(withAnswers({ channels: Array(9).fill(configuration.channels[0]) })), 400],
     ['an extra key inside the answers', () => post(body({ configuration: { ...configuration, attachment: 'x' } })), 400],
   ])('rejects %s', async (_label, request, status) => {
-    const { deps, sent, store } = harness()
-    expect((await handle(request(), deps)).status).toBe(status)
+    const { run, sent, store } = harness()
+    expect((await run(request())).status).toBe(status)
     expect(sent).toEqual([])
     expect(store.signups).toEqual([])
   })
 
+  it.each([
+    'Example Widgets Ltd', "O'Reilly & Sons (UK), Inc.", 'Société Générale', '株式会社サンプル', 'Yahoo!', 'A+B Co-op 24',
+  ])('accepts the ordinary organization name %s', async (organizationName) => {
+    const { run, sent } = harness()
+    expect((await run(post(withAnswers({ organizationName })))).status).toBe(202)
+    expect(sent).toHaveLength(1)
+  })
+
+  it('never lets typed text become live markup in the emailed HTML policy', async () => {
+    const { run, sent } = harness()
+    await run(post(withAnswers({ organizationName: "O'Reilly & Sons (UK), Inc." })))
+    const zip = unzipSync(Uint8Array.from(atob(sent[0]!.attachment.contentBase64), (char) => char.charCodeAt(0)))
+    const html = strFromU8(zip['disclose-io-vdp.html']!)
+    expect(html).toContain('Reilly &amp; Sons (UK), Inc.')
+    expect(html).not.toMatch(/<(script|img|svg|iframe|object|embed|form)\b/i)
+    expect(html).not.toMatch(/\son[a-z]+\s*=/i)
+  })
+
   it('refuses when the abuse check fails', async () => {
-    const { deps, sent } = harness()
-    expect((await handle(post(body({ turnstileToken: 'bot' })), deps)).status).toBe(403)
+    const { run, sent } = harness()
+    expect((await run(post(body({ turnstileToken: 'bot' })))).status).toBe(403)
     expect(sent).toEqual([])
   })
 
   it('answers a filled honeypot like a success and does nothing', async () => {
-    const { deps, sent, store } = harness()
-    expect((await handle(post(body({ honeypot: 'https://spam.example' })), deps)).status).toBe(202)
+    const { run, sent, store } = harness()
+    expect((await run(post(body({ honeypot: 'https://spam.example' })))).status).toBe(202)
     expect(sent).toEqual([])
     expect(store.signups).toEqual([])
   })
 
   it('answers unknown API paths itself and never passes them on', async () => {
-    const { deps } = harness()
-    expect((await handle(new Request(`${ORIGIN}/api/anything`), deps)).status).toBe(404)
-    expect((await handle(new Request(`${ORIGIN}/api/email-artifacts`), deps)).status).toBe(405)
+    const { run } = harness()
+    expect((await run(new Request(`${ORIGIN}/api/anything`))).status).toBe(404)
+    expect((await run(new Request(`${ORIGIN}/api/email-artifacts`))).status).toBe(405)
   })
 })
 
 describe('email endpoint: limits', () => {
   it('mails one address at most twice a day, answering the same way after that', async () => {
-    const { deps, sent } = harness()
+    const { run, sent, used } = harness()
     for (let attempt = 0; attempt < 4; attempt++) {
       // Gmail ignores dots and +tags, so these are all one mailbox.
       const email = ['jo.smith@gmail.com', 'josmith+a@gmail.com', 'j.o.smith@googlemail.com', 'josmith@gmail.com'][attempt]!
-      expect((await handle(post(body({ email }), {}, `203.0.113.${attempt + 1}`), deps)).status).toBe(202)
+      expect((await run(post(body({ email }), {}, `203.0.113.${attempt + 1}`))).status).toBe(202)
     }
     expect(sent).toHaveLength(LIMITS.perAddressDay)
     expect(normalizeForLimits('Jo.Smith+x@GoogleMail.com')).toBe('josmith@gmail.com')
+    // Requests that sent nothing did not use up the shared daily allowance.
+    expect(used('global')).toBe(LIMITS.perAddressDay)
   })
 
   it('limits one network per day', async () => {
-    const { deps, sent } = harness()
+    const { run, sent } = harness()
     const statuses: number[] = []
     for (let attempt = 0; attempt < LIMITS.perIpDay + 1; attempt++) {
-      statuses.push((await handle(post(body({ email: `user${attempt}@example.org` })), deps)).status)
+      statuses.push((await run(post(body({ email: `user${attempt}@example.org` })))).status)
     }
     expect(statuses).toEqual([...Array(LIMITS.perIpDay).fill(202), 429])
     expect(sent).toHaveLength(LIMITS.perIpDay)
   })
 
-  it('treats one IPv6 /64 as one network', async () => {
-    const { deps } = harness()
-    const statuses: number[] = []
-    for (let attempt = 0; attempt < LIMITS.perIpDay + 1; attempt++) {
-      statuses.push((await handle(post(body({ email: `v6-${attempt}@example.org` }), {}, `2001:db8:1:2::${attempt + 1}`), deps)).status)
-    }
-    expect(statuses.at(-1)).toBe(429)
+  it('treats one IPv6 /48 as one network', () => {
+    const network = (ip: string) => clientNetwork(new Request(ORIGIN, { headers: { 'CF-Connecting-IP': ip } }))
+    expect(network('2001:db8:1:2::1')).toBe(network('2001:db8:1:ffff:aaaa::9'))
+    expect(network('2001:db8:1::1')).not.toBe(network('2001:db8:2::1'))
+    expect(network('203.0.113.7')).toBe('203.0.113.7')
   })
 
-  it('stops for everyone at the global daily cap', async () => {
-    const { deps, sent } = harness({ globalDailyCap: 2 })
+  it('stops for everyone at the global daily cap, with one answer for every address', async () => {
+    const { run, sent, store, deps } = harness({ globalDailyCap: 2 })
     const statuses: number[] = []
     for (let attempt = 0; attempt < 3; attempt++) {
-      statuses.push((await handle(post(body({ email: `cap${attempt}@example.org` }), {}, `198.51.100.${attempt + 1}`), deps)).status)
+      statuses.push((await run(post(body({ email: `cap${attempt}@example.org` }), {}, `198.51.100.${attempt + 1}`))).status)
     }
     expect(statuses).toEqual([202, 202, 503])
     expect(sent).toHaveLength(2)
+    // An address that is already over its own limit gets the same 503, not a telltale 202.
+    expect((await run(post(body({ email: 'cap0@example.org' }), {}, '198.51.100.50'))).status).toBe(503)
+    expect(deps.globalDailyCap).toBe(2)
+    expect(store.signups).toHaveLength(2)
   })
 })
 
 describe('delete link', () => {
-  async function signupAndToken() {
+  async function signupAndToken(extraSignups: Array<Record<string, unknown>> = []) {
     const context = harness()
-    await handle(post(body()), context.deps)
+    await context.run(post(body()))
+    for (const [index, extra] of extraSignups.entries()) await context.run(post(body(extra), {}, `198.51.100.${index + 1}`))
     const token = context.sent[0]!.text.match(/\/api\/forget#([a-z0-9-]+)/)![1]!
     return { ...context, token }
   }
 
-  const forgetPost = (token: string, mode: string, origin = ORIGIN) =>
+  // A real browser sends "Origin: null" here, because the delete page is served with
+  // "Referrer-Policy: no-referrer". The delete code is the authorization.
+  const forgetPost = (token: string, mode: string) =>
     new Request(`${ORIGIN}/api/forget`, {
       method: 'POST',
-      headers: { Origin: origin, 'Content-Type': 'application/x-www-form-urlencoded' },
+      headers: { Origin: 'null', 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ token, mode }),
     })
 
   it('changes nothing on a GET, which is what mail scanners send', async () => {
-    const { deps, store } = await signupAndToken()
-    const response = await handle(new Request(`${ORIGIN}/api/forget`), deps)
+    const { run, store } = await signupAndToken()
+    const response = await run(new Request(`${ORIGIN}/api/forget`))
     expect(response.status).toBe(200)
     expect(await response.text()).toContain('Delete my record')
     expect(store.signups).toHaveLength(1)
   })
 
-  it('deletes the record and queues the newsletter removal', async () => {
-    const { deps, store, token } = await signupAndToken()
-    expect((await handle(forgetPost(token, 'delete'), deps)).status).toBe(200)
+  it('deletes every record for the address and cancels a newsletter add that has not been applied', async () => {
+    const { run, store, token } = await signupAndToken([{ newsletter: false }])
+    expect(store.signups).toHaveLength(2)
+    expect((await run(forgetPost(token, 'delete'))).status).toBe(200)
     expect(store.signups).toEqual([])
-    expect(store.ghost.map((entry) => entry.action)).toEqual(['add', 'remove'])
+    expect(store.ghost.map((entry) => entry.action)).toEqual(['remove'])
     expect(store.suppressed.size).toBe(0)
   })
 
   it('can also block all future mail to the address, without keeping the address', async () => {
-    const { deps, store, sent, token } = await signupAndToken()
-    await handle(forgetPost(token, 'suppress'), deps)
+    const { run, store, sent, token } = await signupAndToken()
+    await run(forgetPost(token, 'suppress'))
     expect(store.suppressed.size).toBe(1)
     expect([...store.suppressed].join()).not.toContain('person')
-    expect((await handle(post(body(), {}, '198.51.100.9'), deps)).status).toBe(202)
+    expect((await run(post(body(), {}, '198.51.100.9'))).status).toBe(202)
     expect(sent).toHaveLength(1)
   })
 
   it('gives the same answer for a wrong code and deletes nothing', async () => {
-    const { deps, store } = await signupAndToken()
-    expect((await handle(forgetPost('not-a-real-code-000000', 'delete'), deps)).status).toBe(200)
+    const { run, store } = await signupAndToken()
+    expect((await run(forgetPost('not-a-real-code-000000', 'delete'))).status).toBe(200)
     expect(store.signups).toHaveLength(1)
   })
 })

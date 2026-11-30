@@ -1,6 +1,7 @@
 import { strToU8, zipSync } from 'fflate'
 
 import { buildPolicyBundleFiles } from '@/domain/bundle'
+import type { PolicyConfiguration } from '@/domain/types'
 
 import { composeMail, NOTICE, NOTICE_NAME, resendSender, type SendMail } from './mail'
 import { MAX_BODY_BYTES, normalizeForLimits, parseEmailRequest } from './schema'
@@ -42,6 +43,8 @@ export type Deps = {
   store: Store
   send: SendMail
   verifyHuman: (token: string) => Promise<boolean>
+  /** Runs work after the response has been sent (ctx.waitUntil in production). */
+  defer: (work: Promise<void>) => void
   now: () => Date
   randomId: () => string
 }
@@ -76,7 +79,7 @@ async function sha256Hex(value: string): Promise<string> {
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
-/** IPv6 addresses are grouped by /64, since one subscriber holds the whole block. */
+/** IPv6 addresses are grouped by /48: a single host or customer is commonly given that much. */
 export function clientNetwork(request: Request): string {
   const ip = (request.headers.get('CF-Connecting-IP') ?? '').trim().toLowerCase()
   if (!ip) return 'unknown'
@@ -85,7 +88,7 @@ export function clientNetwork(request: Request): string {
   const groups = head.split(':').filter(Boolean)
   const missing = 8 - groups.length - tail.split(':').filter(Boolean).length
   const full = [...groups, ...Array(Math.max(missing, 0)).fill('0'), ...tail.split(':').filter(Boolean)]
-  return full.slice(0, 4).join(':') + '::/64'
+  return full.slice(0, 3).join(':') + '::/48'
 }
 
 function toBase64(bytes: Uint8Array): string {
@@ -154,46 +157,78 @@ async function emailArtifacts(request: Request, deps: Deps): Promise<Response> {
   const emailKey = await hmacHex(deps.hashSecret, `email:${normalizeForLimits(email)}`)
   const networkKey = await hmacHex(deps.hashSecret, `net:${day}:${clientNetwork(request)}`)
 
-  if (!(await deps.store.reserve(`ip:${networkKey}`, LIMITS.perIpDay, dayEnd))) return json(429, { error: 'rate_limited' })
-  // Suppressed and over-limit addresses get the success answer, so the form cannot be used to
-  // learn whether an address is on the do-not-email list or has been mailed already.
-  if (await deps.store.isSuppressed(emailKey)) return ACCEPTED()
-  if (!(await deps.store.reserve(`addr:${emailKey}:${day}`, LIMITS.perAddressDay, dayEnd))) return ACCEPTED()
+  const ipBucket = `ip:${networkKey}`
+  const globalBucket = `global:${day}`
+  const dayBucket = `addr:${emailKey}:${day}`
+  const monthBucket = `addr30:${emailKey}:${window30}`
   const windowEnd = new Date((window30 + 2) * 30 * DAY_MS).toISOString()
-  if (!(await deps.store.reserve(`addr30:${emailKey}:${window30}`, LIMITS.perAddress30Days, windowEnd))) return ACCEPTED()
-  if (!(await deps.store.reserve(`global:${day}`, deps.globalDailyCap, dayEnd))) return json(503, { error: 'unavailable' })
 
+  if (!(await deps.store.reserve(ipBucket, LIMITS.perIpDay, dayEnd))) return json(429, { error: 'rate_limited' })
+  // The global cap is decided before anything that depends on the address, so "unavailable" is
+  // the same answer for every address.
+  if (!(await deps.store.reserve(globalBucket, deps.globalDailyCap, dayEnd))) return json(503, { error: 'unavailable' })
+  // Suppressed and over-limit addresses get the success answer, so the form cannot be used to
+  // learn whether an address is on the do-not-email list or has been mailed already. Units that
+  // were reserved for a request that sends nothing are given back.
+  if (await deps.store.isSuppressed(emailKey)) {
+    await deps.store.release(globalBucket)
+    return ACCEPTED()
+  }
+  if (!(await deps.store.reserve(dayBucket, LIMITS.perAddressDay, dayEnd))) {
+    await deps.store.release(globalBucket)
+    return ACCEPTED()
+  }
+  if (!(await deps.store.reserve(monthBucket, LIMITS.perAddress30Days, windowEnd))) {
+    await deps.store.release(globalBucket)
+    await deps.store.release(dayBucket)
+    return ACCEPTED()
+  }
+
+  // The answer goes back now and the sending happens afterwards, so a request that sends and one
+  // that does not take about the same time and give the same answer.
+  deps.defer(deliver(deps, { email, emailKey, newsletter, configuration, now }).then(async (sent) => {
+    if (sent) return
+    await deps.store.release(globalBucket)
+    await deps.store.release(dayBucket)
+    await deps.store.release(monthBucket)
+  }).catch(() => {}))
+  return ACCEPTED()
+}
+
+async function deliver(
+  deps: Deps,
+  job: { email: string; emailKey: string; newsletter: boolean; configuration: PolicyConfiguration; now: Date },
+): Promise<boolean> {
   const id = deps.randomId()
   const forgetToken = deps.randomId() + deps.randomId()
-  const files = buildPolicyBundleFiles(configuration, now)
+  const files = buildPolicyBundleFiles(job.configuration, job.now)
   const zip = zipSync(
     Object.fromEntries([[NOTICE_NAME, NOTICE], ...Object.entries(files)].map(([name, content]) => [name, strToU8(content)])),
     { level: 6 },
   )
-
   const sent = await deps
     .send(composeMail({
-      to: email,
-      newsletter,
+      to: job.email,
+      newsletter: job.newsletter,
       forgetUrl: `${deps.origin}/api/forget#${forgetToken}`,
       zipBase64: toBase64(zip),
       idempotencyKey: id,
     }))
     .catch(() => false)
-  if (!sent) return json(502, { error: 'send_failed' })
+  if (!sent) return false
 
-  const at = now.toISOString()
+  const at = job.now.toISOString()
   await deps.store.insertSignup({
     id,
-    email,
-    emailKey,
+    email: job.email,
+    emailKey: job.emailKey,
     createdAt: at,
-    newsletter,
+    newsletter: job.newsletter,
     consentVersion: CONSENT_VERSION,
     forgetHash: await sha256Hex(forgetToken),
   })
-  if (newsletter) await deps.store.queueGhost(id, email, 'add', at)
-  return ACCEPTED()
+  if (job.newsletter) await deps.store.queueGhost(id, job.email, 'add', at)
+  return true
 }
 
 // The delete link carries its token after "#", which browsers never send to a server, so the
@@ -202,12 +237,13 @@ const FORGET_PAGE = `<p>Use the buttons below to remove your address from Policy
 <form method="post" action="/api/forget"><p><label for="token">Delete code from your email link</label><br><input type="text" id="token" name="token" autocomplete="off" required></p>
 <button type="submit" name="mode" value="delete">Delete my record</button>
 <button type="submit" name="mode" value="suppress" class="quiet">Delete it and never email this address again</button></form>
-<p>If you ticked the newsletter box, deleting your record also removes the newsletter subscription that came from Policymaker. "Never email this address again" keeps a keyed fingerprint of the address, not the address itself, so we can honor it.</p>
+<p>This deletes every Policymaker record for your address. If you ticked the newsletter box, it also removes the newsletter subscription that came from Policymaker. "Never email this address again" keeps a keyed fingerprint of the address, not the address itself, so we can honor it.</p>
 <script>if(location.hash.length>1){document.getElementById('token').value=location.hash.slice(1)}</script>`
 
 async function forget(request: Request, deps: Deps): Promise<Response> {
   if (request.method === 'GET') return page(200, 'Delete my address', FORGET_PAGE)
-  if (request.headers.get('Origin') !== deps.origin) return page(403, 'Request not accepted', '<p>Open the link from your email again and retry.</p>')
+  // No Origin check here. The delete code is the authorization, and this page is served with
+  // "Referrer-Policy: no-referrer", under which browsers send "Origin: null" on the form post.
   const bytes = await readLimited(request, 2048)
   if (bytes === null) return page(413, 'Request not accepted', '<p>That request was too large.</p>')
   const form = new URLSearchParams(new TextDecoder().decode(bytes))
@@ -217,7 +253,7 @@ async function forget(request: Request, deps: Deps): Promise<Response> {
   const removed = await deps.store.forget(await sha256Hex(token))
   if (!removed) return done
   const at = deps.now().toISOString()
-  if (removed.newsletter) await deps.store.queueGhost(deps.randomId(), removed.email, 'remove', at)
+  for (const email of removed.newsletterEmails) await deps.store.queueGhost(deps.randomId(), email, 'remove', at)
   if (form.get('mode') === 'suppress') await deps.store.suppress(removed.emailKey, at)
   return done
 }
@@ -251,7 +287,7 @@ async function verifyTurnstile(secret: string, origin: string, token: string): P
   return result.success === true && result.hostname === new URL(origin).hostname && result.action === 'email-artifacts'
 }
 
-export function depsFromEnv(env: Env): Deps {
+export function depsFromEnv(env: Env, defer: Deps['defer']): Deps {
   const origin = env.ALLOWED_ORIGIN ?? ''
   const configured = Boolean(env.RESEND_API_KEY && env.MAIL_FROM && env.TURNSTILE_SECRET && env.HASH_SECRET && origin)
   return {
@@ -266,14 +302,15 @@ export function depsFromEnv(env: Env): Deps {
       replyTo: env.MAIL_REPLY_TO ?? 'hello@disclose.io',
     }),
     verifyHuman: (token) => verifyTurnstile(env.TURNSTILE_SECRET ?? '', origin, token),
+    defer,
     now: () => new Date(),
     randomId: () => crypto.randomUUID(),
   }
 }
 
 export default {
-  fetch(request: Request, env: Env): Promise<Response> {
-    return handle(request, depsFromEnv(env))
+  fetch(request: Request, env: Env, ctx: { waitUntil(work: Promise<unknown>): void }): Promise<Response> {
+    return handle(request, depsFromEnv(env, (work) => ctx.waitUntil(work)))
   },
   /** Daily: enforce the 12-month retention and clear expired limit buckets. */
   async scheduled(_event: unknown, env: Env): Promise<void> {

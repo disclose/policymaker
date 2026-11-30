@@ -36,7 +36,11 @@ bun run test              # includes tests/worker.test.ts
 
 ## Limits
 
-Per network: 5 a day. Per address: 2 a day and 3 in 30 days. Everyone: the global daily cap. An address over its limit, or on the do-not-email list, gets the same answer as a success, so the form cannot be used to find out whether an address has been mailed.
+Per network (an IPv4 address or an IPv6 /48): 5 a day. Per address: 2 a day and 3 in a 30-day window. Everyone: the global daily cap, decided before anything that depends on the address. An address over its limit, or on the do-not-email list, gets the same answer as a success, and the answer is sent before the email is, so the form cannot be used to find out whether an address has been mailed. A request that ends without an email gives its reserved units back.
+
+## What the server accepts
+
+Typed values are checked against allowlists, because the HTML policy is rendered from Markdown with raw HTML enabled. An organization name may contain letters, digits, spaces and `. , & ' ( ) ! + -`. Addresses must be plain ASCII email addresses. Links must be HTTPS and free of quotes, brackets and angle brackets. A visitor whose answers fall outside this can still download the files.
 
 ## Reporting a problem
 
