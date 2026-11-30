@@ -76,6 +76,7 @@ Run `bun run verify` before every pull request or release.
 | `src/domain/` | Pure validation and artifact-generation logic |
 | `src/state/` | In-memory wizard state and completion rules |
 | `src/components/` | Reusable presentation and form controls |
+| `src/styles.css` | All styling: design tokens shared with lookup.disclose.io, light theme by default, dark theme by button |
 | `src/views/` | Route-level wizard and download screens |
 | `src/content/` | Product guidance, never canonical policy wording |
 | `tests/` | Unit, component, property, routing, and workflow coverage |

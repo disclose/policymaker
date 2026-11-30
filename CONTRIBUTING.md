@@ -34,6 +34,8 @@ Source availability and UI availability are deliberately different concepts. DIO
 - Keep validation and generation in pure modules under `src/domain/`.
 - Keep wizard data in the in-memory state module; do not add accounts, storage, analytics payload data, or backend persistence.
 - Preserve the existing public route and artifact filename contracts.
+- Style through the design tokens in `src/styles.css`. Do not add literal colors or per-component style blocks, and keep the policy preview light in both themes.
+- Keep the theme choice in memory. `scripts/check-architecture.ts` fails the build if source under `src/` mentions browser storage.
 - Associate every visible form prompt with its control and expose specific validation feedback through visible text and ARIA attributes.
 - Treat HTTPS and standards constraints as generation preconditions, not deployment suggestions.
 - Add focused unit tests and a property test when a rule describes a class of inputs.
@@ -63,7 +65,7 @@ Run the complete gate:
 bun run verify
 ```
 
-For UI changes, also complete the four-step wizard at desktop and mobile sizes, inspect the browser console, and download the affected artifacts. Validate their actual contents rather than only checking that a button was clicked.
+For UI changes, also complete the four-step wizard at desktop and mobile sizes, in both the light and dark themes, inspect the browser console, and download the affected artifacts. Validate their actual contents rather than only checking that a button was clicked.
 
 ## Pull-request checklist
 
