@@ -61,6 +61,7 @@ The two legacy paths stay in `ROUTES` so the static build still emits a 200-stat
 - security.txt expires 364 days after generation and is intended for HTTPS `/.well-known/security.txt` as UTF-8 `text/plain`.
 - DNS records use `_security.<domain>` and include one `security_expires` value.
 - Policy bodies always come from the pinned DIOTerms revision; application prose never becomes policy source.
+- Typed values are inserted into policies as inert text. Policies are rendered with raw HTML allowed (the right-to-left templates need it), so `renderPolicy` writes angle brackets in typed values as entities and escapes square brackets in the organization name. A typed value cannot open a tag or form a link in the preview or in a downloaded file.
 
 These contracts live in pure functions and are exercised with examples plus property-based tests.
 
