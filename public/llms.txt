@@ -12,7 +12,8 @@ License: open source (see https://github.com/disclose/policymaker)
 - Produces a **security.txt** file (RFC 9116) with your security contact and policy URLs.
 - Produces normative **DNS Security TXT** records at `_security.<domain>`.
 - Downloads individual artifacts or a seven-file ZIP with deployment instructions.
-- Keeps answers only in the current browser tab; there is no policymaker account or backend persistence.
+- Keeps answers only in the current browser tab; there is no policymaker account, and answers are never stored on a server.
+- Optional: on the Download step a visitor can choose to have the files emailed. Only then are the answers and the email address sent to the Policymaker server, which rebuilds the files, emails them, and keeps the address and date for 12 months.
 
 ## How to use
 Open the site, provide an organization and reporting channels, choose the disclosure timeline and safe-harbor options, then preview, copy, or download the outputs. Only semantically complete locale and policy combinations from the pinned DIOTerms revision are offered.

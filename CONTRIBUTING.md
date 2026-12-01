@@ -33,6 +33,7 @@ Source availability and UI availability are deliberately different concepts. DIO
 - Use TypeScript and Vue 3 Composition API.
 - Keep validation and generation in pure modules under `src/domain/`.
 - Keep wizard data in the in-memory state module; do not add accounts, storage, analytics payload data, or backend persistence.
+- The app has exactly one network call, in `src/domain/emailDelivery.ts`, for the optional email box. Do not add another; `scripts/check-architecture.ts` fails the build if you do. Server code lives only in `worker/`.
 - Preserve the existing public route and artifact filename contracts.
 - Style through the design tokens in `src/styles.css`. Do not add literal colors or per-component style blocks, and keep the policy preview light in both themes.
 - Keep the theme choice in memory. `scripts/check-architecture.ts` fails the build if source under `src/` mentions browser storage.

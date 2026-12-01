@@ -2,12 +2,15 @@
 import { onMounted } from 'vue'
 
 import DownloadTabs from '@/components/DownloadTabs.vue'
+import EmailArtifacts from '@/components/EmailArtifacts.vue'
 import AppButton from '@/components/AppButton.vue'
 import { policyId, trackBundleDownload, trackPolicyGenerated, trackWizardStep } from '@/domain/analytics'
 import { downloadPolicyBundle } from '@/domain/bundle'
+import { emailDeliveryConfig } from '@/domain/emailDelivery'
 import { usePolicymaker } from '@/state/policymaker'
 
 const { configuration } = usePolicymaker()
+const emailConfig = emailDeliveryConfig()
 
 onMounted(() => {
   trackWizardStep('download')
@@ -37,6 +40,7 @@ function downloadAll(): void {
       <li>Add the generated records beneath <code>_security.&lt;domain&gt;</code>.</li>
       <li>Verify both discovery methods and renew them before their expiry.</li>
     </ol>
+    <EmailArtifacts v-if="emailConfig" :config="emailConfig" />
     <DownloadTabs />
     <RouterView />
   </article>

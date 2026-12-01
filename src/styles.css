@@ -1054,6 +1054,72 @@ code {
   border-radius: var(--radius-lg);
 }
 
+/* Optional "Email me these files" box */
+.email-artifacts {
+  padding: 1.5rem;
+  margin: 1rem 0 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+}
+
+.email-artifacts h2 {
+  margin: 0.35rem 0 0.5rem;
+  font-size: 1.25rem;
+}
+
+.email-artifacts__intro p:last-child {
+  margin: 0 0 1rem;
+  color: var(--muted);
+}
+
+.email-artifacts__form > label {
+  display: block;
+  margin-bottom: 0.5rem;
+  color: var(--heading);
+  font-weight: 600;
+}
+
+.email-artifacts__trap {
+  position: absolute;
+  left: -9999px;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+
+.email-artifacts__choice {
+  display: flex;
+  gap: 0.6rem;
+  align-items: flex-start;
+  margin: 1rem 0 0;
+  cursor: pointer;
+}
+
+.email-artifacts__choice input {
+  margin-top: 0.3rem;
+  accent-color: var(--accent);
+}
+
+.email-artifacts__notice {
+  margin: 1rem 0;
+  color: var(--muted);
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.email-artifacts__check {
+  min-height: 1px;
+  margin-bottom: 1rem;
+}
+
+.email-artifacts__status {
+  min-height: 1.4em;
+  margin: 0.75rem 0 0;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
 .sr-only {
   position: absolute;
   width: 1px;

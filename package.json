@@ -19,7 +19,8 @@
     "policies:check": "bun scripts/generate-policy-source.ts --check",
     "policies:update": "bun scripts/update-dioterms.ts",
     "lint:legacy": "bun scripts/check-legacy.ts",
-    "lint:architecture": "bun scripts/check-architecture.ts"
+    "lint:architecture": "bun scripts/check-architecture.ts",
+    "worker:build": "bun build worker/src/index.ts --target=browser --format=esm --minify --outfile worker/dist/worker.js"
   },
   "dependencies": {
     "fflate": "^0.8.3",

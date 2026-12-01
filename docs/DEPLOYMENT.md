@@ -46,6 +46,17 @@ GitHub Pages can keep serving the previous HTML for a short time after the workf
 
 Do not treat a successful HTTP probe alone as browser verification; GitHub Pages routing and cached browser assets must be exercised through the user path.
 
+## Email service
+
+The optional email box needs two things that are deployed separately from the static site.
+
+1. **The Worker.** `bun run worker:build` writes `worker/dist/worker.js`. Deploy it to Cloudflare with a D1 database bound as `DB` (schema in `worker/schema.sql`), a route for `policymaker.disclose.io/api/*`, and a daily cron trigger. Settings and secrets are listed in [worker/README.md](../worker/README.md). The `workers.dev` address must be disabled.
+2. **The build flags.** The site shows the box only when it is built with `VITE_EMAIL_API=/api/email-artifacts` and `VITE_TURNSTILE_SITE_KEY` set. Without them the box is absent and the site makes no call to any server.
+
+Turn the service off at any time by setting `EMAIL_ENABLED` to anything other than `on`. The box then tells visitors to download the files instead.
+
+Before turning it on, send one real message and read its headers: SPF or DKIM must align with the sending domain and DMARC must pass. Open and click tracking must be off at the mail provider.
+
 ## Failed deployments
 
 The deploy step is gated on the build job. If verification fails, production remains on the previous `gh-pages` revision. Fix the failing source or test on a branch and rerun the workflow; never bypass `bun run verify` or publish `dist/` manually.

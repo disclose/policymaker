@@ -27,7 +27,7 @@
 - DNS Security TXT records; and
 - a ZIP containing the policies, discovery artifacts, and deployment instructions.
 
-Everything runs in the browser. Answers stay in the current tab, are not sent to a policymaker backend, and reset when the page reloads. Generated policy material is available under [CC0 1.0](LICENSE.md).
+Everything runs in the browser. Answers stay in the current tab and reset when the page reloads. They reach a server in one case only: when you open the optional "Email me these files" box on the Download step and press Send. That box is off unless a build turns it on, so a fork has no server at all. Generated policy material is available under [CC0 1.0](LICENSE.md).
 
 ## Canonical policy source
 
@@ -79,6 +79,7 @@ Run `bun run verify` before every pull request or release.
 | `src/styles.css` | All styling: design tokens shared with lookup.disclose.io, light theme by default, dark theme by button |
 | `src/views/` | Route-level wizard and download screens |
 | `src/content/` | Product guidance, never canonical policy wording |
+| `worker/` | The only server-side code: the optional email endpoint (see [worker/README.md](worker/README.md)) |
 | `tests/` | Unit, component, property, routing, and workflow coverage |
 | `public/` | Static metadata, discovery files, images, and custom-domain configuration |
 
